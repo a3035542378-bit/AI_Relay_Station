@@ -37,6 +37,8 @@
 
 个人和管理员共用 Open WebUI 的连接设置组件。服务端补丁装入虚拟环境后，前端需使用同版本的源码构建。在装有 Node.js 22 的构建机上，下载并解压 PyPI 发布的 open-webui 0.13.5 源码包，运行 `sh deploy/build_frontend.sh /path/to/open_webui-0.13.5`。把生成的 `build/_app/immutable/` 合并至 wheel 的 `open_webui/frontend/_app/immutable/`，保留旧的哈希资源供已打开的聊天使用。备份后替换该目录下对应的 `_app/version.json` 和 `index.html`，最后重启服务。
 
+简体中文补译保存在 `deploy/zh-CN.json`。构建脚本将它合并到当前版本的原生语言包，检查空白条目和插值变量，再生成带内容哈希的前端资源。升级 Open WebUI 时，需对照新版词条更新补译并重新构建。
+
 ## 部署与运维
 
 应用目录为 `/opt/office-webui`，数据目录为 `/var/lib/office-webui`。备份应同时保留应用数据和仅 root 可读的 `/etc/office-webui.env`。TLS 使用服务器已有的 IP 证书，Nginx 在 8443 接受访问并转发到回环地址 18765。
