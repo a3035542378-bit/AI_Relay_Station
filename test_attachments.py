@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
 from extractor import router
-from document_formats import extract, InvalidDocument
+from document_formats import extract, InvalidDocument, MAX_TEXT
 
 
 def workbook_fixture():
@@ -53,9 +53,30 @@ def test_word_paragraph_and_table():
     assert extract(word_fixture("周四交付"), ".docx").count("周四交付") == 2
 
 
-def test_size_limit():
-    with pytest.raises(InvalidDocument):
-        extract(word_fixture("长" * 45_000), ".docx")
+def test_text_limit_counts_characters_across_parts():
+    assert extract(("长" * MAX_TEXT).encode(), ".txt") == "长" * MAX_TEXT
+    with pytest.raises(InvalidDocument, match=f"{MAX_TEXT:,}"):
+        extract(("长" * (MAX_TEXT + 1)).encode(), ".txt")
+    with pytest.raises(InvalidDocument, match=f"{MAX_TEXT:,}"):
+        extract(word_fixture("长" * (MAX_TEXT // 2)), ".docx")
+
+
+def test_large_excel_upload_preserves_every_row(monkeypatch):
+    book = Workbook()
+    rows = [f"第{i}行" + "文" * 216 for i in range(381)]
+    for row in rows:
+        book.active.append([row])
+    buffer = io.BytesIO()
+    book.save(buffer)
+    monkeypatch.setenv("EXTERNAL_DOCUMENT_LOADER_API_KEY", "fixture")
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        response = client.put("/office-extractor/process", content=buffer.getvalue(), headers={
+            "Authorization": "Bearer fixture", "X-Filename": "large.xlsx",
+        })
+    assert response.status_code == 200
+    assert response.json()["page_content"].splitlines() == ["工作表 Sheet", *rows]
 
 
 def test_extractor_permissions_and_bad_upload(monkeypatch):

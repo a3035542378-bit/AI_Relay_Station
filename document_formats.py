@@ -14,7 +14,8 @@ from zipfile import ZipFile
 from defusedxml.ElementTree import iterparse, fromstring
 
 MAX_BYTES = 8 * 1024 * 1024
-MAX_TEXT = 80_000
+MAX_TEXT = 160_000
+TEXT_LIMIT_ERROR = f"文件提取后的正文超过 {MAX_TEXT:,} 个字符，请拆分后上传。"
 
 
 class InvalidDocument(ValueError):
@@ -140,7 +141,7 @@ def read_odf(archive):
                     line = buf.getvalue()
                     repeats = max(1, int(row.get(namespace + "number-rows-repeated", 1)))
                     if repeats * len(line) > MAX_TEXT:
-                        raise InvalidDocument("工作表内容过多，请拆分后上传。")
+                        raise InvalidDocument(TEXT_LIMIT_ERROR)
                     yield line * repeats
         return
     for element in root.iter():
@@ -239,7 +240,7 @@ def read_legacy(raw, suffix):
             output.seek(0)
             data = output.read(MAX_TEXT * 4 + 1)
             if len(data) > MAX_TEXT * 4:
-                raise InvalidDocument("文件文字超过 8 万字符，请拆分后上传。")
+                raise InvalidDocument(TEXT_LIMIT_ERROR)
             if suffix == ".ppt" and not data.strip():
                 yield from read_ppt_textboxes(raw)
             else:
@@ -287,7 +288,7 @@ def extract(raw, suffix):
         for part in parts(bytes(raw), suffix.lower()):
             length += len(part)
             if length > MAX_TEXT:
-                raise InvalidDocument("文件文字超过 8 万字符，请拆分后上传。")
+                raise InvalidDocument(TEXT_LIMIT_ERROR)
             output.write(part)
         text = output.getvalue().strip()
     if not text:
