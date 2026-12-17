@@ -14,8 +14,7 @@ from zipfile import ZipFile
 from defusedxml.ElementTree import iterparse, fromstring
 
 MAX_BYTES = 8 * 1024 * 1024
-MAX_TEXT = 160_000
-TEXT_LIMIT_ERROR = f"文件提取后的正文超过 {MAX_TEXT:,} 个字符，请拆分后上传。"
+TEXT_LIMIT_ERROR = "提取后的正文超过 8 MiB（按 UTF-8 计算），请拆分后上传。"
 
 
 class InvalidDocument(ValueError):
@@ -118,6 +117,7 @@ def read_odf(archive):
             for row in table.iter(namespace + "table-row"):
                 values = []
                 gaps = 0
+                row_bytes = 0
                 for cell in row:
                     if cell.tag not in {namespace + "table-cell", namespace + "covered-table-cell"}:
                         continue
@@ -132,6 +132,9 @@ def read_odf(archive):
                         continue
                     if len(values) + gaps + count > 16384:
                         raise InvalidDocument("工作表列数过多，请拆分后上传。")
+                    row_bytes += len(value.encode("utf-8")) * count
+                    if row_bytes > MAX_BYTES:
+                        raise InvalidDocument(TEXT_LIMIT_ERROR)
                     values.extend([""] * gaps)
                     values.extend([value] * count)
                     gaps = 0
@@ -140,7 +143,7 @@ def read_odf(archive):
                     csv.writer(buf, lineterminator="\n").writerow(values)
                     line = buf.getvalue()
                     repeats = max(1, int(row.get(namespace + "number-rows-repeated", 1)))
-                    if repeats * len(line) > MAX_TEXT:
+                    if repeats * len(line.encode("utf-8")) > MAX_BYTES:
                         raise InvalidDocument(TEXT_LIMIT_ERROR)
                     yield line * repeats
         return
@@ -238,8 +241,8 @@ def read_legacy(raw, suffix):
             if done.returncode:
                 raise InvalidDocument("旧版 Office 文件无法读取，请另存为 .docx 或 .pptx。")
             output.seek(0)
-            data = output.read(MAX_TEXT * 4 + 1)
-            if len(data) > MAX_TEXT * 4:
+            data = output.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
                 raise InvalidDocument(TEXT_LIMIT_ERROR)
             if suffix == ".ppt" and not data.strip():
                 yield from read_ppt_textboxes(raw)
@@ -283,14 +286,14 @@ def parts(raw, suffix):
 def extract(raw, suffix):
     if len(raw) > MAX_BYTES:
         raise InvalidDocument("单文件上限 8 MiB。")
-    length = 0
-    with io.StringIO() as output:
+    # Bound the expanded document by its stored UTF-8 size, including separators.
+    with io.BytesIO() as output:
         for part in parts(bytes(raw), suffix.lower()):
-            length += len(part)
-            if length > MAX_TEXT:
+            encoded = part.encode("utf-8")
+            if output.tell() + len(encoded) > MAX_BYTES:
                 raise InvalidDocument(TEXT_LIMIT_ERROR)
-            output.write(part)
-        text = output.getvalue().strip()
+            output.write(encoded)
+        text = output.getvalue().decode("utf-8").strip()
     if not text:
         raise InvalidDocument("文件中未找到可读取的正文。")
     return text

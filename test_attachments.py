@@ -1,6 +1,6 @@
 import io
 from xml.sax.saxutils import escape
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from fastapi import FastAPI
@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
 from extractor import router
-from document_formats import extract, InvalidDocument, MAX_TEXT
+from document_formats import extract, InvalidDocument, MAX_BYTES
 
 
 def workbook_fixture():
@@ -27,7 +27,7 @@ def word_fixture(text):
     xml = ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
            f'<w:body>{content}<w:tbl><w:tr><w:tc>{content}</w:tc></w:tr></w:tbl></w:body></w:document>')
     buffer = io.BytesIO()
-    with ZipFile(buffer, "w") as archive:
+    with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as archive:
         archive.writestr("[Content_Types].xml", (
             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
@@ -53,17 +53,34 @@ def test_word_paragraph_and_table():
     assert extract(word_fixture("周四交付"), ".docx").count("周四交付") == 2
 
 
-def test_text_limit_counts_characters_across_parts():
-    assert extract(("长" * MAX_TEXT).encode(), ".txt") == "长" * MAX_TEXT
-    with pytest.raises(InvalidDocument, match=f"{MAX_TEXT:,}"):
-        extract(("长" * (MAX_TEXT + 1)).encode(), ".txt")
-    with pytest.raises(InvalidDocument, match=f"{MAX_TEXT:,}"):
-        extract(word_fixture("长" * (MAX_TEXT // 2)), ".docx")
+def test_upload_and_expanded_text_limits():
+    text = "长" * (MAX_BYTES // 3) + "a" * (MAX_BYTES % 3)
+    assert extract(text.encode(), ".txt") == text
+    with pytest.raises(InvalidDocument, match="单文件"):
+        extract(text.encode() + b"x", ".txt")
+    with pytest.raises(InvalidDocument, match="正文超过 8 MiB"):
+        extract((text + "x").encode("gb18030"), ".txt")
+    with pytest.raises(InvalidDocument, match="正文超过 8 MiB"):
+        extract(word_fixture("长" * (MAX_BYTES // 6)), ".docx")
+
+
+@pytest.mark.parametrize("rows, columns", [(10_000_000, 1), (1, 16_384)])
+def test_repeated_ods_values_respect_expanded_size(rows, columns):
+    out = io.BytesIO()
+    with ZipFile(out, "w") as archive:
+        archive.writestr("content.xml",
+                         '<root xmlns:o="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                         'xmlns:t="urn:oasis:names:tc:opendocument:xmlns:table:1.0">'
+                         f'<o:spreadsheet><t:table><t:table-row t:number-rows-repeated="{rows}">'
+                         f'<t:table-cell t:number-columns-repeated="{columns}"><p>{"长" * 200}</p>'
+                         '</t:table-cell></t:table-row></t:table></o:spreadsheet></root>')
+    with pytest.raises(InvalidDocument, match="正文超过 8 MiB"):
+        extract(out.getvalue(), ".ods")
 
 
 def test_large_excel_upload_preserves_every_row(monkeypatch):
     book = Workbook()
-    rows = [f"第{i}行" + "文" * 216 for i in range(381)]
+    rows = [f"第{i}行" + "文" * 410 for i in range(1479)]
     for row in rows:
         book.active.append([row])
     buffer = io.BytesIO()
