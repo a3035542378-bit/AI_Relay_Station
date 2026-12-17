@@ -124,8 +124,19 @@ def recover_pending():
     return False
 
 
+async def verify_route(control):
+    check = await control.get("/proxies/Office/delay", params={
+        "url": "https://www.gstatic.com/generate_204", "timeout": 9000,
+    })
+    check.raise_for_status()
+    if not check.json().get("delay"):
+        raise ValueError("no working egress")
+
+
 async def install_candidate(candidate, old, control):
     if old == candidate:
+        # A successful download of the same file says nothing about its reachability.
+        await verify_route(control)
         return
     pending = STATE / ".previous-nodes"
     replace_nodes(old, pending)
@@ -134,12 +145,7 @@ async def install_candidate(candidate, old, control):
         await reload_nodes(control)
         health = await control.get("/providers/proxies/subscription/healthcheck", timeout=35)
         health.raise_for_status()
-        check = await control.get("/proxies/Office/delay", params={
-            "url": "https://www.gstatic.com/generate_204", "timeout": 9000,
-        })
-        check.raise_for_status()
-        if not check.json().get("delay"):
-            raise ValueError("no working egress")
+        await verify_route(control)
     except Exception:
         replace_nodes(old)
         await reload_nodes(control)

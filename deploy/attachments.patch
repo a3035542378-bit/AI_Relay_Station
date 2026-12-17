@@ -1,0 +1,86 @@
+--- a/routers/files.py
++++ b/routers/files.py
+@@ -136,6 +136,10 @@
+     return bool(content_extraction_engine and _matches_configured_mime_type(supported, content_type))
+
+
++# Serialise the entire extraction and persistence step on the small office host.
++_office_document_slot = asyncio.Semaphore(1)
++
++
+ async def process_uploaded_file(
+     request,
+     file,
+@@ -284,11 +288,12 @@
+             )
+
+     try:
+-        if db:
+-            await _process_handler(db)
+-        else:
+-            async with get_async_db_context() as db_session:
+-                await _process_handler(db_session)
++        async with _office_document_slot:
++            if db:
++                await _process_handler(db)
++            else:
++                async with get_async_db_context() as db_session:
++                    await _process_handler(db_session)
+     finally:
+         _cleanup_local_cache(file_path)
+
+@@ -463,6 +468,8 @@
+             db=db,
+         )
+
++        del contents
++
+         if 'channel_id' in file_metadata:
+             channel = await Channels.get_channel_by_id_and_user_id(file_metadata['channel_id'], user.id, db=db)
+             if channel:
+@@ -621,7 +628,8 @@
+     if result:
+         try:
+             await asyncio.to_thread(Storage.delete_all_files)
+-            await ASYNC_VECTOR_DB_CLIENT.reset()
++            if not await Config.get('rag.bypass_embedding_and_retrieval'):
++                await ASYNC_VECTOR_DB_CLIENT.reset()
+         except Exception as e:
+             log.exception(e)
+             log.error('Error deleting files')
+@@ -796,7 +804,9 @@
+         # Propagate content change to all knowledge collections referencing
+         # this file.  Without this the old embeddings remain in the knowledge
+         # collection and RAG returns both stale and current data (#20558).
+-        knowledges = await Knowledges.get_knowledges_by_file_id(id, db=db)
++        knowledges = []
++        if not await Config.get('rag.bypass_embedding_and_retrieval'):
++            knowledges = await Knowledges.get_knowledges_by_file_id(id, db=db)
+         failed_collections = []
+         for knowledge in knowledges:
+             try:
+@@ -1067,11 +1077,14 @@
+         )
+
+     if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
++        use_vectors = not await Config.get('rag.bypass_embedding_and_retrieval')
+         # Clean up KB associations and embeddings before deleting
+         knowledges = await Knowledges.get_knowledges_by_file_id(id, db=db)
+         for knowledge in knowledges:
+             # Remove KB-file relationship
+             await Knowledges.remove_file_from_knowledge_by_id(knowledge.id, id, db=db)
++            if not use_vectors:
++                continue
+             # Clean KB embeddings (same logic as /knowledge/{id}/file/remove)
+             try:
+                 await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, filter={'file_id': id})
+@@ -1084,7 +1097,8 @@
+         if result:
+             try:
+                 await asyncio.to_thread(Storage.delete_file, file.path)
+-                await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'file-{id}')
++                if use_vectors:
++                    await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'file-{id}')
+             except Exception as e:
+                 log.exception(e)
+                 log.error('Error deleting files')

@@ -44,14 +44,17 @@ proxy-providers:
     health-check:
       enable: true
       url: https://www.gstatic.com/generate_204
-      interval: 900
+      interval: 300
+      lazy: false
       timeout: 5000
 proxy-groups:
   - name: Office
-    type: fallback
+    type: url-test
+    tolerance: 150
+    lazy: false
     use: [subscription]
     url: https://www.gstatic.com/generate_204
-    interval: 900
+    interval: 300
     timeout: 5000
 rule-providers:
   mainland-ip:

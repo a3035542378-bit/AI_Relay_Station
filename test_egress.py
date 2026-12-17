@@ -91,6 +91,18 @@ def test_interrupted_update_recovers_verified_file(tmp_path, monkeypatch):
     assert active.read_bytes() == b"last verified"
 
 
+def test_unchanged_subscription_must_still_have_a_working_route():
+    def handler(request):
+        assert request.method == "GET" and request.url.path == "/proxies/Office/delay"
+        return httpx.Response(200, json={"delay": 0})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://localhost") as c:
+            with pytest.raises(ValueError, match="no working egress"):
+                await egress.install_candidate(b"same", b"same", c)
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("office_ok", [True, False])
 def test_scheduled_refresh_prefers_office_then_direct(tmp_path, monkeypatch, office_ok):
     calls = []

@@ -17,13 +17,15 @@ Environment=OFFLINE_MODE=true
 Environment=BYPASS_EMBEDDING_AND_RETRIEVAL=true
 Environment=RAG_EMBEDDING_ENGINE=openai
 Environment=RAG_FULL_CONTEXT=true
-Environment=RAG_FILE_MAX_SIZE=8
+Environment=RAG_FILE_MAX_SIZE=16
 Environment=RAG_FILE_MAX_COUNT=3
 Environment=WEBUI_AUTH=true
 Environment=ENABLE_SIGNUP=false
 Environment=ENABLE_OLLAMA_API=false
 Environment=ENABLE_VERSION_UPDATE_CHECK=false
 Environment=WEBUI_SESSION_COOKIE_SECURE=true
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_TRIM_THRESHOLD_=262144
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=OMP_NUM_THREADS=1
 Environment=TOKENIZERS_PARALLELISM=false

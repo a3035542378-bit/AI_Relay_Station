@@ -10,6 +10,15 @@ from starlette.datastructures import Headers
 
 log = logging.getLogger("office.knowledge")
 _write_locks = WeakValueDictionary()
+MARKDOWN_MAX_BYTES = 2 * 1024 * 1024
+
+
+def markdown_error(content, *, optional=False):
+    if not optional and not content.strip():
+        return "请提供非空 Markdown 正文。"
+    if len(content) > MARKDOWN_MAX_BYTES or len(content.encode("utf-8")) > MARKDOWN_MAX_BYTES:
+        return "单次 Markdown 写入上限为 2 MiB（UTF-8），更大的文档请作为文件上传。"
+    return None
 
 
 async def _store_markdown(request, user, knowledge_id, content):
@@ -23,7 +32,9 @@ async def _store_markdown(request, user, knowledge_id, content):
 
     raw = content.encode("utf-8")
     # Match Open WebUI Loader.load after the extractor strips outer whitespace.
-    text = ftfy.fix_text(content.strip(), unescape_html=False, fix_character_width=False, uncurl_quotes=False)
+    text = await asyncio.to_thread(
+        ftfy.fix_text, content.strip(), unescape_html=False, fix_character_width=False, uncurl_quotes=False
+    )
     digest = sha256(raw).hexdigest()
     # Match both the original bytes' checksum and extracted text before reusing a prior upload.
     stmt = select(File.id).where(
@@ -63,15 +74,15 @@ async def save_knowledge_markdown(knowledge_id: str, content: str,
     """Save Markdown as a document in the user's existing private knowledge base. Use this for requests to add content to an existing base. Return the link and only report success when content_saved is true.
 
     :param knowledge_id: Exact existing knowledge base ID, supplied by the user or found with search_knowledge_bases.
-    :param content: Full Markdown document to store.
+    :param content: Full Markdown document to store (up to 2 MiB in UTF-8).
     """
     from open_webui.models.config import Config
     from open_webui.models.knowledge import Knowledges
     from open_webui.models.users import UserModel
     from open_webui.utils.access_control import has_permission
 
-    if not content.strip() or len(content) > 80000:
-        return {"content_saved": False, "error": "请提供不超过 8 万字符的非空 Markdown 正文。"}
+    if error := markdown_error(content):
+        return {"content_saved": False, "error": error}
     user = UserModel(**__user__)
     if user.role != "admin" and not await has_permission(
         user.id, "workspace.knowledge", await Config.get("user.permissions")
@@ -100,7 +111,7 @@ async def create_private_knowledge(name: str, description: str = "", content: st
 
     :param name: Name requested for the new private knowledge base.
     :param description: Brief description of its purpose.
-    :param content: Optional initial Markdown document.
+    :param content: Optional initial Markdown document (up to 2 MiB in UTF-8).
     """
     from open_webui.models.knowledge import KnowledgeForm
     from open_webui.models.users import UserModel
@@ -109,8 +120,8 @@ async def create_private_knowledge(name: str, description: str = "", content: st
     name = name.strip()
     if not name:
         return {"error": "请提供知识库名称。"}
-    if len(content) > 80000:
-        return {"error": "初始文档超过 8 万字符，请缩短后创建。"}
+    if error := markdown_error(content, optional=True):
+        return {"error": error, "content_saved": False}
     user = UserModel(**__user__)
     form = KnowledgeForm(name=name, description=description, access_grants=[])
     knowledge = await create_new_knowledge(__request__, form, user=user)

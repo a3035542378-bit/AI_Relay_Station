@@ -13,8 +13,10 @@ from zipfile import ZipFile
 
 from defusedxml.ElementTree import iterparse, fromstring
 
-MAX_BYTES = 8 * 1024 * 1024
-TEXT_LIMIT_ERROR = "提取后的正文超过 8 MiB（按 UTF-8 计算），请拆分后上传。"
+MAX_MIB = 16
+MAX_BYTES = MAX_MIB * 1024 * 1024
+FILE_LIMIT_ERROR = f"单文件上限 {MAX_MIB} MiB。"
+TEXT_LIMIT_ERROR = f"提取后的正文超过 {MAX_MIB} MiB（按 UTF-8 计算），请拆分后上传。"
 
 
 class InvalidDocument(ValueError):
@@ -285,7 +287,7 @@ def parts(raw, suffix):
 
 def extract(raw, suffix):
     if len(raw) > MAX_BYTES:
-        raise InvalidDocument("单文件上限 8 MiB。")
+        raise InvalidDocument(FILE_LIMIT_ERROR)
     # Bound the expanded document by its stored UTF-8 size, including separators.
     with io.BytesIO() as output:
         for part in parts(bytes(raw), suffix.lower()):
@@ -303,7 +305,7 @@ if __name__ == "__main__":
     if sys.platform.startswith("linux"):
         import resource
         for kind, limit in [(resource.RLIMIT_CPU, 12), (resource.RLIMIT_AS, 384 * 1024 ** 2),
-                            (resource.RLIMIT_FSIZE, 10 * 1024 ** 2), (resource.RLIMIT_CORE, 0)]:
+                            (resource.RLIMIT_FSIZE, MAX_BYTES + 1), (resource.RLIMIT_CORE, 0)]:
             resource.setrlimit(kind, (limit, limit))
     try:
         sys.stdout.buffer.write(extract(sys.stdin.buffer.read(MAX_BYTES + 1), sys.argv[1]).encode())

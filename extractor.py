@@ -8,7 +8,7 @@ from pathlib import Path, PurePath
 from urllib.parse import unquote
 from fastapi import APIRouter, HTTPException, Request
 
-from document_formats import InvalidDocument, MAX_BYTES
+from document_formats import FILE_LIMIT_ERROR, InvalidDocument, MAX_BYTES
 
 router = APIRouter()
 log = logging.getLogger("office.extractor")
@@ -66,7 +66,7 @@ async def process_file(request: Request):
             data = bytearray()
             async for chunk in request.stream():
                 if len(chunk) + len(data) > MAX_BYTES:
-                    raise HTTPException(413, "单文件上限 8 MiB。")
+                    raise HTTPException(413, FILE_LIMIT_ERROR)
                 data.extend(chunk)
             text = await run_worker(data, suffix)
     except HTTPException:

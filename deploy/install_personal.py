@@ -27,8 +27,8 @@ def edit(path, before, after):
     os.replace(temp, path)
 
 
-def install_fulltext(root):
-    patch = Path(__file__).resolve().with_name("fulltext.patch")
+def install_patch(root, filename):
+    patch = Path(__file__).resolve().with_name(filename)
     command = ["git", "apply", "--whitespace=nowarn"]
     applied = subprocess.run([*command, "--reverse", "--check", patch], cwd=root,
                              stderr=subprocess.DEVNULL)
@@ -42,7 +42,8 @@ def install():
     if importlib.metadata.version("open-webui") != "0.13.5":
         raise RuntimeError("Verify personal-model integration before upgrading Open WebUI")
     root = Path(importlib.util.find_spec("open_webui").origin).parent
-    install_fulltext(root)
+    install_patch(root, "fulltext.patch")
+    install_patch(root, "attachments.patch")
     tools = root / "utils" / "tools.py"
     line = "    # Time utilities - available for date calculations"
     edit(tools, line, """    if (is_builtin_tool_enabled('files') and get_model_capability('file_upload')
@@ -76,6 +77,10 @@ def install():
     edit(knowledge, line, """        if await Config.get('rag.bypass_embedding_and_retrieval'):
             return False
 """ + line)
+    line = "    # Remove content from the vector database\n    await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, filter={'file_id': form_data.file_id})"
+    edit(knowledge, line, """    # Remove content from the vector database
+    if not await Config.get('rag.bypass_embedding_and_retrieval'):
+        await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, filter={'file_id': form_data.file_id})""")
     base = root / "main.py"
     api = root / "routers" / "openai.py"
     line = "    models.extend(model for model in (await get_tether_models(user)).values() if model['id'] not in known)"

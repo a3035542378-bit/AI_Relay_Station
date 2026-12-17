@@ -88,3 +88,15 @@ def test_glm_thinking_only_on_official_endpoint():
     base = "https://open.bigmodel.cn/api/paas/v4"
     assert prepare_request(base, "glm-5.4", body) == ("/chat/completions", {**body, "model": "glm-5.4"})
     assert "thinking" not in prepare_request(base + "/other", "glm-5.4", body)[1]
+
+
+def test_glm_54_always_thinks_and_rejects_disabled():
+    base = "https://open.bigmodel.cn/api/paas/v4"
+    body = {"thinking": {"type": "disabled"}, "messages": []}
+    _, payload = prepare_request(base, "glm-5.4", body)
+    assert payload["thinking"]["type"] == "enabled"
+    assert payload["reasoning_effort"] == "low"
+    assert body["thinking"]["type"] == "disabled"
+    assert prepare_request(base, "glm-4.6", body)[1]["thinking"] == body["thinking"]
+    assert prepare_request(base, "glm-5.4", {"reasoning_effort": "none"})[1]["reasoning_effort"] == "low"
+    assert prepare_request(base, "glm-5.4", {"reasoning_effort": "max"})[1]["reasoning_effort"] == "max"

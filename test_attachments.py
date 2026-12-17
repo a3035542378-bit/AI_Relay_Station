@@ -58,10 +58,21 @@ def test_upload_and_expanded_text_limits():
     assert extract(text.encode(), ".txt") == text
     with pytest.raises(InvalidDocument, match="单文件"):
         extract(text.encode() + b"x", ".txt")
-    with pytest.raises(InvalidDocument, match="正文超过 8 MiB"):
+    with pytest.raises(InvalidDocument, match="正文超过 16 MiB"):
         extract((text + "x").encode("gb18030"), ".txt")
-    with pytest.raises(InvalidDocument, match="正文超过 8 MiB"):
-        extract(word_fixture("长" * (MAX_BYTES // 6)), ".docx")
+    with pytest.raises(InvalidDocument, match="正文超过 16 MiB"):
+        # This fixture writes two copies of the paragraph. Exceed the cap even without delimiters.
+        extract(word_fixture("长" * (MAX_BYTES // 6 + 1)), ".docx")
+
+
+def test_markdown_byte_limit_and_optional_initial_content():
+    from private_knowledge import markdown_error, MARKDOWN_MAX_BYTES
+    text = "测" * (MARKDOWN_MAX_BYTES // 3) + "x" * (MARKDOWN_MAX_BYTES % 3)
+    assert len(text) > 80000 and markdown_error(text) is None
+    assert markdown_error("   ") and not markdown_error("", optional=True)
+    for optional in (True, False):
+        assert "2 MiB" in markdown_error(text + "y", optional=optional)
+        assert markdown_error("😀" * (MARKDOWN_MAX_BYTES // 4), optional=optional) is None
 
 
 @pytest.mark.parametrize("rows, columns", [(10_000_000, 1), (1, 16_384)])
@@ -72,9 +83,9 @@ def test_repeated_ods_values_respect_expanded_size(rows, columns):
                          '<root xmlns:o="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
                          'xmlns:t="urn:oasis:names:tc:opendocument:xmlns:table:1.0">'
                          f'<o:spreadsheet><t:table><t:table-row t:number-rows-repeated="{rows}">'
-                         f'<t:table-cell t:number-columns-repeated="{columns}"><p>{"长" * 200}</p>'
+                         f'<t:table-cell t:number-columns-repeated="{columns}"><p>{"长" * 400}</p>'
                          '</t:table-cell></t:table-row></t:table></o:spreadsheet></root>')
-    with pytest.raises(InvalidDocument, match="正文超过 8 MiB"):
+    with pytest.raises(InvalidDocument, match="正文超过 16 MiB"):
         extract(out.getvalue(), ".ods")
 
 

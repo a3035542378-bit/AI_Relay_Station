@@ -26,6 +26,14 @@ def prepare_request(endpoint: str, model: str, body: dict) -> tuple[str, dict]:
     if endpoint.rstrip("/") == "https://open.bigmodel.cn/api/paas/v4" and model.lower().startswith("glm-"):
         if "thinking" in body:
             payload["thinking"] = deepcopy(body["thinking"])
+        if model.lower() == "glm-5.4":
+            # GLM-5.4 rejects disabled thinking with code 1210. Use the lowest supported effort.
+            thinking = payload.get("thinking")
+            if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+                thinking["type"] = "enabled"
+                payload["reasoning_effort"] = "low"
+            elif payload.get("reasoning_effort") in ("none", "minimal"):
+                payload["reasoning_effort"] = "low"
     if endpoint.rstrip("/") != "https://api.openai.com/v1" or model not in GPT_62_MODELS:
         return "/chat/completions", payload
 
