@@ -3,6 +3,14 @@ log-level: silent
 ipv6: true
 allow-lan: false
 external-controller-unix: /var/lib/office-egress/control.sock
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  # The personal adapter pins a validated public IP. Use SNI to route, never to re-resolve it.
+  override-destination: false
+  sniff:
+    TLS:
+      ports: [443]
 tun:
   enable: true
   device: office-tun
@@ -21,6 +29,14 @@ dns:
   default-nameserver: [223.5.5.5, 119.29.29.29]
   proxy-server-nameserver: ["https://223.5.5.5/dns-query"]
   nameserver: ["https://1.1.1.1/dns-query#Office"]
+  direct-nameserver: ["https://223.5.5.5/dns-query"]
+  nameserver-policy:
+    "api.deepseek.com": &domestic-dns "https://223.5.5.5/dns-query"
+    "api.moonshot.cn": *domestic-dns
+    "api.xiaomimimo.com": *domestic-dns
+    "open.bigmodel.cn": *domestic-dns
+    "dashscope.aliyuncs.com": *domestic-dns
+    "api.siliconflow.cn": *domestic-dns
 proxy-providers:
   subscription:
     type: file
@@ -37,5 +53,30 @@ proxy-groups:
     url: https://www.gstatic.com/generate_204
     interval: 900
     timeout: 5000
+rule-providers:
+  mainland-ip:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    path: ./rules/mainland-ip.mrs
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs
+    proxy: Office
+    interval: 86400
 rules:
+  - IP-CIDR,223.5.5.5/32,DIRECT,no-resolve
+  - DOMAIN,api.deepseek.com,DIRECT
+  - DOMAIN,api.moonshot.cn,DIRECT
+  - DOMAIN,api.xiaomimimo.com,DIRECT
+  - DOMAIN,open.bigmodel.cn,DIRECT
+  - DOMAIN,dashscope.aliyuncs.com,DIRECT
+  - DOMAIN,api.siliconflow.cn,DIRECT
+  - DOMAIN,api.openai.com,Office
+  - DOMAIN,generativelanguage.googleapis.com,Office
+  - DOMAIN,api.anthropic.com,Office
+  - DOMAIN,api.x.ai,Office
+  - DOMAIN,openrouter.ai,Office
+  - DOMAIN,api.groq.com,Office
+  - DOMAIN,api.mistral.ai,Office
+  - DOMAIN,dns.google,Office
+  - RULE-SET,mainland-ip,DIRECT
   - MATCH,Office

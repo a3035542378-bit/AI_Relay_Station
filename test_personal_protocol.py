@@ -80,3 +80,11 @@ def test_tool_and_history_use_stateless_responses(context, webui_converter):
     assert payload["include"] == ["reasoning.encrypted_content"] and payload["store"] is False
     assert payload["stream"] is True
     assert {"reasoning_effort", "response_format", "temperature", "seed", "max_tokens"}.isdisjoint(payload)
+
+
+def test_glm_thinking_only_on_official_endpoint():
+    body = {"messages": [], "max_tokens": 65536, "temperature": 1.0,
+            "thinking": {"type": "enabled", "clear_thinking": False}, "reasoning_effort": "high"}
+    base = "https://open.bigmodel.cn/api/paas/v4"
+    assert prepare_request(base, "glm-5.4", body) == ("/chat/completions", {**body, "model": "glm-5.4"})
+    assert "thinking" not in prepare_request(base + "/other", "glm-5.4", body)[1]

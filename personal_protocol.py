@@ -23,6 +23,9 @@ def needs_responses(payload: dict) -> bool:
 def prepare_request(endpoint: str, model: str, body: dict) -> tuple[str, dict]:
     payload = {key: value for key, value in body.items() if key in CHAT_FIELDS}
     payload["model"] = model
+    if endpoint.rstrip("/") == "https://open.bigmodel.cn/api/paas/v4" and model.lower().startswith("glm-"):
+        if "thinking" in body:
+            payload["thinking"] = deepcopy(body["thinking"])
     if endpoint.rstrip("/") != "https://api.openai.com/v1" or model not in GPT_62_MODELS:
         return "/chat/completions", payload
 

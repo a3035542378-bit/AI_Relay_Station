@@ -13,6 +13,7 @@ _ERROR_CODES = {
     "insufficient_quota": "此连接的服务商额度不足，请查看服务商账户的余额及限额。",
     "billing_not_active": "此连接的服务商账户尚未启用计费。",
     "rate_limit_exceeded": "服务商限制了请求频率，请稍后重试。",
+    "engine_overloaded_error": "服务商的模型引擎当前过载，请稍后重试或选择其他可用模型。",
     "context_length_exceeded": "消息或附件超出了模型上下文长度，请缩短后重试。",
     "unsupported_country_region_territory": "服务商限制了此请求所在地区的访问。",
 }
@@ -28,7 +29,7 @@ _PUBLIC_PARAMS = frozenset({
     "max_tokens", "max_completion_tokens", "stop", "tools", "tool_choice",
     "parallel_tool_calls", "response_format", "seed", "presence_penalty",
     "frequency_penalty", "reasoning_effort", "modalities", "audio", "logprobs",
-    "top_logprobs", "logit_bias",
+    "top_logprobs", "logit_bias", "thinking",
 })
 
 

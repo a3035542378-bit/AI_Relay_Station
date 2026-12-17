@@ -10,6 +10,7 @@ from personal_errors import provider_error
     (400, {"code": "unsupported_parameter", "param": "temperature"}, "参数 temperature"),
     (404, {"code": "model_not_found"}, "访问权限"),
     (429, {"type": "insufficient_quota"}, "额度不足"),
+    (429, {"type": "engine_overloaded_error"}, "模型引擎当前过载"),
     (401, {"code": "invalid_api_key"}, "拒绝了密钥"),
     (400, {"type": {}, "code": [], "param": "secret-example"}, "请求"),
 ])

@@ -1,0 +1,299 @@
+--- a/routers/memories.py
++++ b/routers/memories.py
+@@ -125,6 +125,8 @@
+     memories: list[MemoryModel] | None = None,
+     user=None,
+ ) -> int:
++    if await Config.get('rag.bypass_embedding_and_retrieval'):
++        return 0
+     collection_name = f'user-memory-{user_id}'
+     try:
+         await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name)
+@@ -194,24 +196,25 @@
+         meta={'created_by': 'manual'},
+     )
+
+-    vector = await request.app.state.EMBEDDING_FUNCTION(
+-        memory_vector_text(memory.content, memory.path),
+-        prefix=await Config.get('rag.embedding_content_prefix'),
+-        user=user,
+-    )
+-
+-    await upsert_memory_vectors_or_reindex(
+-        request,
+-        user,
+-        [
+-            {
+-                'id': memory.id,
+-                'text': memory_vector_text(memory.content, memory.path),
+-                'vector': vector,
+-                'metadata': _memory_metadata(memory),
+-            }
+-        ],
+-    )
++    if not await Config.get('rag.bypass_embedding_and_retrieval'):
++        vector = await request.app.state.EMBEDDING_FUNCTION(
++            memory_vector_text(memory.content, memory.path),
++            prefix=await Config.get('rag.embedding_content_prefix'),
++            user=user,
++        )
++
++        await upsert_memory_vectors_or_reindex(
++            request,
++            user,
++            [
++                {
++                    'id': memory.id,
++                    'text': memory_vector_text(memory.content, memory.path),
++                    'vector': vector,
++                    'metadata': _memory_metadata(memory),
++                }
++            ],
++        )
+
+     await publish_event(
+         request,
+@@ -249,6 +252,7 @@
+     except ValueError as e:
+         raise HTTPException(status_code=404, detail=str(e))
+
++    use_vectors = not await Config.get('rag.bypass_embedding_and_retrieval')
+     upsert_items = []
+     delete_ids = []
+     response = []
+@@ -258,7 +262,7 @@
+         memory = result.get('memory')
+         if isinstance(memory, MemoryModel):
+             result = {**result, 'memory': memory.model_dump(exclude={'meta'})}
+-            if result.get('status') in {'created', 'updated'}:
++            if use_vectors and result.get('status') in {'created', 'updated'}:
+                 vector = await request.app.state.EMBEDDING_FUNCTION(
+                     memory_vector_text(memory.content, memory.path),
+                     prefix=content_prefix,
+@@ -279,7 +283,7 @@
+     if upsert_items:
+         await upsert_memory_vectors_or_reindex(request, user, upsert_items)
+
+-    if delete_ids:
++    if use_vectors and delete_ids:
+         await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'user-memory-{user.id}', ids=delete_ids)
+
+     for result in response:
+@@ -333,6 +337,26 @@
+     if not memories:
+         raise HTTPException(status_code=404, detail='No memories found for user')
+
++    if await Config.get('rag.bypass_embedding_and_retrieval'):
++        from office_search import query_terms, score_text
++        from open_webui.retrieval.vector.main import SearchResult
++
++        terms = query_terms(form_data.content)
++        matches = []
++        for memory in memories:
++            text = memory_vector_text(memory.content, memory.path)
++            score = score_text(text, terms)
++            if score:
++                matches.append((score, memory, text))
++        matches.sort(key=lambda item: item[0], reverse=True)
++        matches = matches[:max(1, min(form_data.k or 1, 100))]
++        return SearchResult(
++            ids=[[m.id for _, m, _ in matches]],
++            documents=[[text for _, _, text in matches]],
++            metadatas=[[_memory_metadata(m) for _, m, _ in matches]],
++            distances=None,
++        )
++
+     vector = await request.app.state.EMBEDDING_FUNCTION(
+         form_data.content, prefix=await Config.get('rag.embedding_query_prefix'), user=user
+     )
+@@ -504,10 +528,11 @@
+     result = await Memories.delete_memories_by_user_id(user.id, db=db)
+
+     if result:
+-        try:
+-            await ASYNC_VECTOR_DB_CLIENT.delete_collection(f'user-memory-{user.id}')
+-        except Exception as e:
+-            log.error(e)
++        if not await Config.get('rag.bypass_embedding_and_retrieval'):
++            try:
++                await ASYNC_VECTOR_DB_CLIENT.delete_collection(f'user-memory-{user.id}')
++            except Exception as e:
++                log.error(e)
+         await publish_event(
+             request,
+             EVENTS.MEMORY_DELETED,
+@@ -549,7 +574,9 @@
+     if memory is None:
+         raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
+
+-    if form_data.content is not None or form_data.path is not None:
++    if (form_data.content is not None or form_data.path is not None) and not await Config.get(
++        'rag.bypass_embedding_and_retrieval'
++    ):
+         vector = await request.app.state.EMBEDDING_FUNCTION(
+             memory_vector_text(memory.content, memory.path),
+             prefix=await Config.get('rag.embedding_content_prefix'),
+@@ -594,7 +621,8 @@
+     result = await Memories.delete_memory_by_id_and_user_id(memory_id, user.id, db=db)
+
+     if result:
+-        await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'user-memory-{user.id}', ids=[memory_id])
++        if not await Config.get('rag.bypass_embedding_and_retrieval'):
++            await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'user-memory-{user.id}', ids=[memory_id])
+         await publish_event(
+             request,
+             EVENTS.MEMORY_DELETED,
+--- a/tools/builtin.py
++++ b/tools/builtin.py
+@@ -2800,7 +2800,7 @@
+     __files__: list[dict] = None,
+ ) -> str:
+     """
+-    Search files attached to the current chat using semantic/vector search.
++    Search attached files. Long files return keyword excerpts; use view_file with offset for further pages.
+     Pass file_id from the attached_files block to search one file, or omit it to search all attached chat files.
+
+     :param query: The search query to find semantically relevant content
+@@ -2857,6 +2857,12 @@
+         top_k = rag_config.get('rag.top_k') or 5
+         count = top_k if count is None else max(1, min(count, top_k))
+         full_context = all(item.get('context') == 'full' for item in file_items) or rag_config.get('rag.full_context')
++
++        from office_search import CONTEXT_LIMIT, search_files
++        files = [file for _, file in accessible]
++        if full_context and sum(len((file.data or {}).get('content') or '') for file in files) > CONTEXT_LIMIT:
++            matches = await asyncio.to_thread(search_files, files, query, count, preview=True)
++            return JSONCodec.dumps([item for _, item in matches], ensure_ascii=False)
+
+         embedding_function = getattr(__request__.app.state, 'EMBEDDING_FUNCTION', None)
+         if not embedding_function and not full_context:
+@@ -3509,7 +3515,7 @@
+     __model_knowledge__: list[dict] = None,
+ ) -> str:
+     """
+-    Search knowledge base files using semantic/vector search. Searches across collections (KBs),
++    Search knowledge base files by keywords in local mode or semantic search when indexed. Searches across collections (KBs),
+     individual files, and notes that the user has access to.
+     Helpful for internal documentation, uploaded knowledge, and attached model knowledge.
+
+@@ -3556,8 +3562,7 @@
+         user_group_ids = [group.id for group in await Groups.get_groups_by_member_id(user_id, include_inherited=True)]
+
+         embedding_function = getattr(__request__.app.state, 'EMBEDDING_FUNCTION', None)
+-        if not embedding_function:
+-            return JSONCodec.dumps({'error': 'Embedding function not configured'})
++        local_search = await Config.get('rag.bypass_embedding_and_retrieval') or not embedding_function
+         user_model = UserModel(**__user__)
+
+         collection_names = []
+@@ -3569,6 +3574,9 @@
+             for item in __model_knowledge__:
+                 item_type = item.get('type')
+                 item_id = item.get('id')
++
++                if knowledge_ids and (item_type != 'collection' or item_id not in knowledge_ids):
++                    continue
+
+                 if item_type == 'collection':
+                     # Knowledge base - use KB ID as collection name
+@@ -3592,7 +3600,7 @@
+                 elif item_type == 'file':
+                     # Individual file - use file-{id} as collection name
+                     file = await Files.get_file_by_id(item_id)
+-                    if file:
++                    if file and await _has_read_access_to_file(file, __user__):
+                         collection_names.append(f'file-{item_id}')
+
+                 elif item_type == 'note':
+@@ -3652,7 +3660,10 @@
+         chunks.extend(note_results)
+
+         # Query vector collections if any
+-        if collection_names:
++        if collection_names and local_search:
++            from office_search import search_collections
++            chunks.extend(await search_collections(collection_names, query, count))
++        elif collection_names:
+             query_results = await query_collection(
+                 __request__,
+                 collection_names=collection_names,
+@@ -3732,7 +3743,7 @@
+     __user__: dict = None,
+ ) -> str:
+     """
+-    Search knowledge bases by semantic similarity to query.
++    Search knowledge bases by name or description in local mode, or by similarity when indexed.
+     Finds KBs whose name/description match the meaning of your query.
+     Helpful for discovering which knowledge base to query next.
+
+@@ -3756,8 +3767,10 @@
+         user_id = __user__.get('id')
+         user_group_ids = [group.id for group in await Groups.get_groups_by_member_id(user_id, include_inherited=True)]
+         embedding_function = getattr(__request__.app.state, 'EMBEDDING_FUNCTION', None)
+-        if not embedding_function:
+-            return JSONCodec.dumps({'error': 'Embedding function not configured'})
++        if await Config.get('rag.bypass_embedding_and_retrieval') or not embedding_function:
++            return await search_knowledge_bases(
++                query, count=max(1, min(int(count), 50)), __request__=__request__, __user__=__user__
++            )
+         user_model = UserModel(**__user__)
+         query_embedding = await embedding_function(
+             query, prefix=await Config.get('rag.embedding_query_prefix'), user=user_model
+--- a/utils/middleware.py
++++ b/utils/middleware.py
+@@ -1759,7 +1759,7 @@
+         all_full_context = all(item.get('context') == 'full' for item in files)
+
+         queries = []
+-        if not all_full_context:
++        if not all_full_context and not await Config.get('rag.full_context'):
+             try:
+                 queries_response = await generate_queries(
+                     request,
+@@ -1834,6 +1834,9 @@
+                 full_context=all_full_context or rag_config.get('rag.full_context'),
+                 user=user,
+             )
++            if rag_config.get('rag.full_context') and not all_full_context:
++                from office_search import limit_sources
++                sources = await asyncio.to_thread(limit_sources, sources, get_last_user_message(body['messages']))
+         except Exception as e:
+             log.exception(e)
+
+--- a/retrieval/loaders/external_document.py
++++ b/retrieval/loaders/external_document.py
+@@ -1,5 +1,6 @@
+ import logging
+ import os
++import time
+ from typing import Iterator, List, Union
+ from urllib.parse import quote
+
+@@ -61,7 +62,14 @@
+             url = url[:-1]
+
+         try:
+-            response = requests.put(f'{url}/process', data=data, headers=headers)
++            if url == 'http://127.0.0.1:18765/office-extractor':
++                for attempt in range(2):
++                    response = requests.put(f'{url}/process', data=data, headers=headers, timeout=(5, 90))
++                    if attempt or response.status_code != 503 or response.headers.get('Retry-After') != '2':
++                        break
++                    time.sleep(2)
++            else:
++                response = requests.put(f'{url}/process', data=data, headers=headers)
+         except Exception as e:
+             log.error(f'Error connecting to endpoint: {e}')
+             raise Exception(f'Error connecting to endpoint: {e}')
+@@ -92,4 +100,11 @@
+             else:
+                 raise Exception('Error loading document: No content returned')
+         else:
++            if url == 'http://127.0.0.1:18765/office-extractor' and response.status_code in (413, 422, 503):
++                try:
++                    detail = response.json().get('detail')
++                except (ValueError, AttributeError):
++                    detail = None
++                if isinstance(detail, str) and detail:
++                    raise Exception(detail)
+             raise Exception(f'Error loading document: {response.status_code} {response.text}')

@@ -65,7 +65,7 @@ def test_public_target_rejects_internal_answers(ip):
 def test_adapter(repository, monkeypatch, stream):
     client_class = httpx.AsyncClient
     def upstream(request):
-        if request.url.host == "dns.google":
+        if request.url.host == "223.5.5.5":
             return httpx.Response(200, json={"Answer": [{"type": 1, "data": "1.1.1.1"}]})
         assert request.url.host == "1.1.1.1" and request.headers['host'] == "models.example"
         assert request.extensions["sni_hostname"] == "models.example"
@@ -156,7 +156,7 @@ def test_discovery_saved_key_bound_to_owner_and_url(repository, monkeypatch):
 def test_discovery_auth_and_normalization(monkeypatch, host, header, expected):
     client_class = httpx.AsyncClient
     def upstream(request):
-        if request.url.host == "dns.google":
+        if request.url.host == ("dns.google" if host == "api.anthropic.com" else "223.5.5.5"):
             return httpx.Response(200, json={"Answer": [{"type": 1, "data": "1.1.1.1"}]})
         assert request.url.path == "/v1/models" and request.method == "GET"
         assert request.url.host == "1.1.1.1" and request.headers["host"] == host
@@ -180,3 +180,61 @@ def test_discovery_unavailable(monkeypatch, status, body):
     with pytest.raises(HTTPException) as error:
         asyncio.run(personal.ProviderAdapter().list_models("https://1.1.1.1/v1", "fixture"))
     assert error.value.status_code == 502 and "private upstream message" not in error.value.detail
+
+
+def test_pool_isolates_cookies_and_reuses_verified_addresses(repository, monkeypatch):
+    lookups = []
+    sends = []
+
+    def handler(request):
+        if request.url.host == "223.5.5.5":
+            lookups.append(request.url.params["name"])
+            return httpx.Response(200, json={"Answer": [
+                {"data": "1.1.1.1", "type": 1, "TTL": 90}, {"data": "8.8.8.8", "type": 1, "TTL": 90},
+            ]})
+        assert "cookie" not in request.headers
+        assert request.extensions["sni_hostname"] == "open.bigmodel.cn"
+        sends.append(request.url.host)
+        if len(sends) == 1:
+            raise httpx.ConnectTimeout("first address failed")
+        return httpx.Response(200, json={"choices": []}, headers={"set-cookie": "foo=bar"})
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kw: httpx.MockTransport(handler))
+
+    async def run():
+        async with personal.provider_lifespan():
+            row = {"endpoint": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-5.4",
+                   "credential": personal.cipher().encrypt(b"key").decode()}
+            for _ in range(2):
+                await personal.ProviderAdapter().complete(row, {"messages": []})
+            assert len(personal._pools.transports) == 2
+        assert personal._pools is None
+    asyncio.run(run())
+    assert lookups == ["open.bigmodel.cn"]
+    assert sends == ["1.1.1.1", "8.8.8.8", "1.1.1.1"]
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_partial_stream_marks_error_and_keeps_received_text(timeout):
+    class Interrupted(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            if timeout:
+                raise httpx.ReadTimeout("secret provider info")
+
+    async def run():
+        response = httpx.Response(200, stream=Interrupted())
+        body = b"".join([part async for part in personal.stream_events(response)])
+        assert b"partial" in body and b"stream_interrupted" in body
+        assert b"secret" not in body and b"[DONE]" not in body
+        assert response.is_closed
+    asyncio.run(run())
+
+
+def test_limit_non_streaming_response():
+    async def run():
+        response = httpx.Response(200, content=b'{"message":"long"}')
+        with pytest.raises(HTTPException) as exc:
+            await personal.read_limited(response, 10, "too long")
+        assert exc.value.detail == "too long"
+    asyncio.run(run())

@@ -59,6 +59,39 @@ async def download(client, url):
     return provider_bytes(bytes(data))
 
 
+async def office_download(url):
+    # The existing UID route selects office-tun. Keep the subscription URL off argv.
+    account = pwd.getpwnam("office-webui")
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-B", __file__, "--download",
+        user=account.pw_uid, group=account.pw_gid, extra_groups=[],
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        output, _ = await asyncio.wait_for(proc.communicate(url.encode()), timeout=22)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    if proc.returncode:
+        raise ValueError("office download failed")
+    return provider_bytes(output)
+
+
+def download_only():
+    # The synchronous transport tries DNS answers sequentially on the tunnel.
+    with httpx.Client(timeout=12, trust_env=False) as client:
+        with client.stream("GET", sys.stdin.read(), headers={"User-Agent": "Clash.Meta"}) as response:
+            response.raise_for_status()
+            data = bytearray()
+            for chunk in response.iter_bytes():
+                data.extend(chunk)
+                if len(data) > MAX_BYTES:
+                    raise ValueError("size")
+            sys.stdout.buffer.write(data)
+
+
 def replace_nodes(content, path=None):
     account = pwd.getpwnam("office-egress")
     with tempfile.NamedTemporaryFile(dir=STATE, delete=False) as staging:
@@ -115,7 +148,7 @@ async def install_candidate(candidate, old, control):
     pending.unlink()
 
 
-async def refresh(incoming=None):
+async def refresh(incoming=None, *, scheduled=False):
     restored = recover_pending()
     old = NODES.read_bytes()
     transport = httpx.AsyncHTTPTransport(uds=str(STATE / "control.sock"))
@@ -128,6 +161,14 @@ async def refresh(incoming=None):
             return True
         async with httpx.AsyncClient(timeout=12, follow_redirects=False, trust_env=False) as client:
             for index, url in enumerate(SOURCES.read_text().splitlines(), 1):
+                if scheduled:
+                    try:
+                        candidate = await office_download(url)
+                        await install_candidate(candidate, old, control)
+                        LOG.info("Refreshed source %d through office network", index)
+                        return True
+                    except (KeyError, OSError, httpx.HTTPError, ValueError, yaml.YAMLError) as error:
+                        LOG.warning("Office download %d failed (%s)", index, type(error).__name__)
                 try:
                     await install_candidate(await download(client, url), old, control)
                     return True
@@ -138,6 +179,12 @@ async def refresh(incoming=None):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--download"]:
+        try:
+            download_only()
+        except Exception:
+            raise SystemExit(1) from None
+        raise SystemExit(0)
     with (STATE / ".refresh.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
@@ -146,7 +193,7 @@ if __name__ == "__main__":
                     (STATE / ".previous-nodes").unlink()
                 raise SystemExit(0)
             stream = sys.stdin.buffer.read(MAX_BYTES + 1) if sys.argv[1:] == ["--stdin"] else None
-            raise SystemExit(0 if asyncio.run(refresh(stream)) else 1)
+            raise SystemExit(0 if asyncio.run(refresh(stream, scheduled=not sys.argv[1:])) else 1)
         except Exception as error:
             LOG.error("Refresh failed (%s)", type(error).__name__)
             raise SystemExit(1) from None

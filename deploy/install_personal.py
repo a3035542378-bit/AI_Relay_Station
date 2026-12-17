@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 
 
@@ -26,10 +27,22 @@ def edit(path, before, after):
     os.replace(temp, path)
 
 
+def install_fulltext(root):
+    patch = Path(__file__).resolve().with_name("fulltext.patch")
+    command = ["git", "apply", "--whitespace=nowarn"]
+    applied = subprocess.run([*command, "--reverse", "--check", patch], cwd=root,
+                             stderr=subprocess.DEVNULL)
+    if applied.returncode == 0:
+        return
+    subprocess.run([*command, "--check", patch], cwd=root, check=True)
+    subprocess.run([*command, patch], cwd=root, check=True)
+
+
 def install():
     if importlib.metadata.version("open-webui") != "0.13.5":
         raise RuntimeError("Verify personal-model integration before upgrading Open WebUI")
     root = Path(importlib.util.find_spec("open_webui").origin).parent
+    install_fulltext(root)
     tools = root / "utils" / "tools.py"
     line = "    # Time utilities - available for date calculations"
     edit(tools, line, """    if (is_builtin_tool_enabled('files') and get_model_capability('file_upload')
@@ -37,6 +50,31 @@ def install():
         from workbook_export import create_excel_file
         builtin_functions.append(create_excel_file)
 
+""" + line)
+    line = "    # Knowledge base tools - conditional injection based on model knowledge"
+    old_registration = """        from private_knowledge import create_private_knowledge
+        builtin_functions.append(create_private_knowledge)"""
+    registration = """        from private_knowledge import create_private_knowledge, save_knowledge_markdown
+        builtin_functions.extend([create_private_knowledge, save_knowledge_markdown])"""
+    if old_registration in tools.read_text():
+        edit(tools, old_registration, registration)
+    edit(tools, line, """    if is_builtin_tool_enabled('knowledge') and (
+        user.get('role') == 'admin' or await has_permission(
+            user.get('id', ''), 'workspace.knowledge', await Config.get('user.permissions')
+        )
+    ):
+""" + registration + "\n\n" + line)
+    retrieval = root / "routers" / "retrieval.py"
+    query = """                file_result = await ASYNC_VECTOR_DB_CLIENT.query(
+                    collection_name=file_collection_name, filter={'file_id': file.id}
+                )"""
+    edit(retrieval, query, """                file_result = None
+                if not config['rag.bypass_embedding_and_retrieval']:
+""" + "\n".join("    " + part for part in query.splitlines()))
+    knowledge = root / "routers" / "knowledge.py"
+    line = "        content = f'{name}\\n\\n{description}' if description else name"
+    edit(knowledge, line, """        if await Config.get('rag.bypass_embedding_and_retrieval'):
+            return False
 """ + line)
     base = root / "main.py"
     api = root / "routers" / "openai.py"

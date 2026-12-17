@@ -172,3 +172,62 @@ def test_ods_numeric_cached_value_and_empty_columns():
                          '<t:table-cell t:number-columns-repeated="2"/><t:table-cell o:value="35"/>'
                          '</t:table-row></t:table></o:spreadsheet></o:spreadsheet-root>')
     assert extract(buf.getvalue(), ".ods") == "工作表 成本\n,,35"
+
+
+def test_concurrent_uploads_wait_for_single_parser(monkeypatch):
+    import asyncio
+    import httpx
+    import extractor
+    monkeypatch.setenv("EXTERNAL_DOCUMENT_LOADER_API_KEY", "fixture")
+    monkeypatch.setattr(extractor, "parse_slot", asyncio.Semaphore(1))
+    app = FastAPI()
+    app.include_router(router)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            results = await asyncio.gather(*(client.put(
+                "/office-extractor/process", content=word_fixture(str(i)),
+                headers={"Authorization": "Bearer fixture", "X-Filename": "report.docx"}
+            ) for i in range(3)))
+        assert [r.status_code for r in results] == [200, 200, 200]
+        assert all(str(i) in r.json()["page_content"] for i, r in enumerate(results))
+    asyncio.run(run())
+
+
+def test_long_document_search_returns_tail_and_marks_excerpts():
+    from types import SimpleNamespace
+    from office_search import limit_sources, search_files
+    text = "正文" * 305000 + "独特尾标Q962"
+    file = SimpleNamespace(id="id", filename="test.xlsx", data={"content": text})
+    hits = search_files([file], "独特尾标Q962", 3)
+    assert hits[0][1]["partial"] and hits[0][1]["offset"] > 600000
+    assert "独特尾标Q962" in hits[0][1]["content"]
+    result = limit_sources([{"document": [text]}], "独特尾标Q962")[0]["document"][0]
+    assert "节选" in result and "独特尾标Q962" in result and len(result) <= 48000
+
+
+def test_parser_queue_capacity_and_cancellation(monkeypatch):
+    import asyncio
+    import extractor
+    from fastapi import HTTPException
+
+    async def wait():
+        async with extractor.parse_turn():
+            raise AssertionError("second parser started prematurely")
+
+    async def run():
+        monkeypatch.setattr(extractor, "parse_slot", asyncio.Semaphore(1))
+        monkeypatch.setattr(extractor, "admission", asyncio.Semaphore(2))
+        async with extractor.parse_turn():
+            task = asyncio.create_task(wait())
+            await asyncio.sleep(0)
+            with pytest.raises(HTTPException) as exc:
+                await wait()
+            assert exc.value.status_code == 503 and exc.value.headers["Retry-After"] == "2"
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not extractor.admission.locked()
+        async with extractor.parse_turn():
+            assert extractor.parse_slot.locked()
+    asyncio.run(run())

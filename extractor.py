@@ -3,6 +3,7 @@ import logging
 import os
 import secrets
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path, PurePath
 from urllib.parse import unquote
 from fastapi import APIRouter, HTTPException, Request
@@ -12,6 +13,23 @@ from document_formats import InvalidDocument, MAX_BYTES
 router = APIRouter()
 log = logging.getLogger("office.extractor")
 parse_slot = asyncio.Semaphore(1)
+admission = asyncio.Semaphore(6)
+
+
+@asynccontextmanager
+async def parse_turn():
+    busy = HTTPException(503, "解析队列已满或等待超时，请稍后重试。", headers={"Retry-After": "2"})
+    if admission.locked():
+        raise busy
+    async with admission:
+        try:
+            await asyncio.wait_for(parse_slot.acquire(), timeout=60)
+        except TimeoutError as exc:
+            raise busy from exc
+        try:
+            yield
+        finally:
+            parse_slot.release()
 
 
 async def run_worker(data, suffix):
@@ -43,10 +61,8 @@ async def process_file(request: Request):
     ):
         raise HTTPException(403)
     suffix = PurePath(unquote(request.headers.get("x-filename", ""))).suffix.lower()
-    if parse_slot.locked():
-        raise HTTPException(503, "解析器繁忙，请稍后重试。", headers={"Retry-After": "2"})
     try:
-        async with parse_slot:
+        async with parse_turn():
             data = bytearray()
             async for chunk in request.stream():
                 if len(chunk) + len(data) > MAX_BYTES:

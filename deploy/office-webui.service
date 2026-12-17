@@ -29,9 +29,9 @@ Environment=OMP_NUM_THREADS=1
 Environment=TOKENIZERS_PARALLELISM=false
 EnvironmentFile=/etc/office-webui.env
 ExecStart=/opt/office-webui/venv/bin/uvicorn app:app --host 127.0.0.1 --port 18765 --no-access-log
-MemoryHigh=700M
+MemoryHigh=820M
 MemoryMax=850M
-MemorySwapMax=320M
+MemorySwapMax=512M
 CPUQuota=100%
 Restart=on-failure
 RestartSec=12

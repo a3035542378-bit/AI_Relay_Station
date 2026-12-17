@@ -89,3 +89,36 @@ def test_interrupted_update_recovers_verified_file(tmp_path, monkeypatch):
     monkeypatch.setattr(egress, "replace_nodes", active.write_bytes)
     assert egress.recover_pending()
     assert active.read_bytes() == b"last verified"
+
+
+@pytest.mark.parametrize("office_ok", [True, False])
+def test_scheduled_refresh_prefers_office_then_direct(tmp_path, monkeypatch, office_ok):
+    calls = []
+    sources = tmp_path / "sources"
+    sources.write_text("https://primary.invalid/\n")
+    nodes = tmp_path / "nodes.yaml"
+    nodes.write_bytes(b"previous")
+    monkeypatch.setattr(egress, "SOURCES", sources)
+    monkeypatch.setattr(egress, "NODES", nodes)
+    monkeypatch.setattr(egress, "STATE", tmp_path)
+
+    async def office(url):
+        calls.append("office")
+        if not office_ok:
+            raise TimeoutError()
+        return b"office"
+
+    async def direct(client, url):
+        calls.append("direct")
+        return b"direct"
+
+    async def install(candidate, old, control):
+        assert old == b"previous"
+        assert candidate == (b"office" if office_ok else b"direct")
+        calls.append("install")
+
+    monkeypatch.setattr(egress, "office_download", office)
+    monkeypatch.setattr(egress, "download", direct)
+    monkeypatch.setattr(egress, "install_candidate", install)
+    assert asyncio.run(egress.refresh(scheduled=True))
+    assert calls == (["office", "install"] if office_ok else ["office", "direct", "install"])

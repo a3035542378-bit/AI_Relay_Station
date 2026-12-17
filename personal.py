@@ -6,6 +6,8 @@ import ipaddress
 import json
 import logging
 import os
+from contextlib import asynccontextmanager
+from time import monotonic
 from pathlib import Path
 from uuid import uuid4
 
@@ -22,6 +24,10 @@ from personal_errors import provider_error
 from personal_protocol import prepare_request
 
 log = logging.getLogger("office.personal")
+OVERSEAS_API_HOSTS = frozenset({
+    "api.openai.com", "generativelanguage.googleapis.com", "api.anthropic.com",
+    "api.x.ai", "openrouter.ai", "api.groq.com", "api.mistral.ai",
+})
 metadata = MetaData()
 models = Table(
     "personal_model", metadata,
@@ -140,22 +146,150 @@ async def personal_model(user, model_id):
     return entries[0] if entries else None
 
 
-async def public_target(client, endpoint):
-    # 服务使用 fake-IP DNS；查询真实 A 记录并固定 TLS 连接目标，防止地址重绑定。
-    url = httpx.URL(endpoint)
-    host = url.raw_host.decode()
+PRESET_HOSTS = OVERSEAS_API_HOSTS | {
+    "api.deepseek.com", "api.moonshot.cn", "api.xiaomimimo.com",
+    "open.bigmodel.cn", "dashscope.aliyuncs.com", "api.siliconflow.cn",
+}
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class ProviderPools(httpx.AsyncBaseTransport):
+    """Pool connections by TLS name as well as IP. Each request gets its own cookie jar."""
+
+    def __init__(self):
+        self.transports = {}
+        self.answers = {}
+
+    async def handle_async_request(self, request):
+        name = request.extensions.get("sni_hostname")
+        if name not in self.transports:
+            self.transports[name] = httpx.AsyncHTTPTransport(
+                trust_env=False, limits=httpx.Limits(max_connections=16, max_keepalive_connections=4,
+                                                     keepalive_expiry=30)
+            )
+        return await self.transports[name].handle_async_request(request)
+
+    async def shutdown(self):
+        # Client.aclose() calls the base transport's no-op aclose after each request.
+        await asyncio.gather(*(pool.aclose() for pool in self.transports.values()))
+
+
+_pools = None
+
+
+@asynccontextmanager
+async def provider_lifespan():
+    global _pools
+    _pools = ProviderPools()
+    try:
+        yield
+    finally:
+        pools, _pools = _pools, None
+        await pools.shutdown()
+
+
+def provider_client(endpoint, timeout):
+    shared = _pools if httpx.URL(endpoint).host in PRESET_HOSTS else None
+    if shared is not None:
+        return httpx.AsyncClient(timeout=timeout, trust_env=False, transport=shared)
+    return httpx.AsyncClient(timeout=timeout, trust_env=False)
+
+
+async def public_addresses(client, host):
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
-        dns = await client.get("https://dns.google/resolve", params={"name": host, "type": "A"})
-        dns.raise_for_status()
-        answers = [ipaddress.ip_address(a["data"]) for a in dns.json().get("Answer", []) if a.get("type") == 1]
-        if not answers or not all(valid_address(ip) for ip in answers):
-            raise HTTPException(422, "服务地址需要解析到公网 IPv4")
-        address = answers[0]
-    if not valid_address(address):
-        raise HTTPException(422, "模型服务地址必须是公网地址")
-    return url.copy_with(host=str(address)), url.netloc.decode(), host
+        address = None
+    if address is not None:
+        if not valid_address(address):
+            raise HTTPException(422, "模型服务地址必须是公网地址")
+        return [str(address)]
+
+    cache = _pools.answers if _pools and host in PRESET_HOSTS else None
+    if cache is not None and host in cache:
+        expires, addresses = cache[host]
+        if expires > monotonic():
+            return addresses
+    resolver = "https://dns.google/resolve" if host in OVERSEAS_API_HOSTS else "https://223.5.5.5/resolve"
+    for attempt in range(2):
+        try:
+            dns = await client.get(resolver, params={"name": host, "type": "A"}, timeout=5)
+            break
+        except (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError):
+            if attempt:
+                raise
+            log.warning("Retrying public DNS lookup after transport failure")
+    dns.raise_for_status()
+    records = [a for a in dns.json().get("Answer", []) if a.get("type") == 1]
+    answers = [ipaddress.IPv4Address(a["data"]) for a in records]
+    if not answers or not all(valid_address(ip) for ip in answers):
+        raise HTTPException(422, "服务地址需要解析到公网 IPv4")
+    addresses = list(dict.fromkeys(str(ip) for ip in answers))
+    ttl = min(30, *(int(a.get("TTL") or 0) for a in records))
+    if cache is not None and ttl > 0:
+        cache[host] = (monotonic() + ttl, addresses)
+    return addresses
+
+
+async def public_target(client, endpoint):
+    url = httpx.URL(endpoint)
+    host = url.raw_host.decode()
+    addresses = await public_addresses(client, host)
+    return [url.copy_with(host=address) for address in addresses], url.netloc.decode(), host
+
+
+async def send_pinned(client, urls, hostname, headers, payload=None):
+    # Only retry failures before HTTP delivery. Never replay a partial completion.
+    for attempt in range(2):
+        url = urls[attempt % len(urls)]
+        request = client.build_request("GET" if payload is None else "POST", url, json=payload,
+                                       headers=headers, extensions={"sni_hostname": hostname})
+        try:
+            return await client.send(request, stream=True)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            if attempt:
+                if _pools:
+                    _pools.answers.pop(hostname, None)
+                raise
+            log.warning("Retrying private model connection before request delivery")
+
+
+async def read_limited(response, limit, message):
+    content = bytearray()
+    async for chunk in response.aiter_bytes(chunk_size=65536):
+        if len(content) + len(chunk) > limit:
+            raise HTTPException(502, message)
+        content.extend(chunk)
+    return json.loads(content)
+
+
+async def stream_events(response):
+    finished = False
+    try:
+        async for line in response.aiter_lines():
+            if line.startswith("data:"):
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    finished = True
+                elif raw.startswith("{"):
+                    try:
+                        event = json.loads(raw)
+                    except ValueError:
+                        event = {}
+                    if event.get("type") in {"response.completed", "response.failed", "response.incomplete", "error"} or event.get("error"):
+                        finished = True
+                    if any(choice.get("finish_reason") for choice in event.get("choices") or []):
+                        finished = True
+            yield (line + "\n").encode()
+    except httpx.HTTPError as exc:
+        log.warning("Private model stream interrupted (%s)", type(exc).__name__)
+    finally:
+        await response.aclose()
+    if not finished:
+        error = {"error": {"message": "模型回复中断，已保留收到的部分，请继续提问。", "code": "stream_interrupted"}}
+        yield b"\n"
+        yield ("data: " + json.dumps(error, ensure_ascii=False) + "\n").encode()
+        yield b"\n"
 
 
 def valid_address(address):
@@ -174,19 +308,17 @@ def provider_headers(hostname, key, *, listing=False):
 class ProviderAdapter:
     async def list_models(self, endpoint, key):
         try:
-            async with asyncio.timeout(15), httpx.AsyncClient(timeout=10, trust_env=False) as client:
-                url, authority, hostname = await public_target(client, endpoint + "/models")
+            async with asyncio.timeout(15), provider_client(endpoint, 10) as client:
+                urls, authority, hostname = await public_target(client, endpoint + "/models")
                 headers = provider_headers(hostname, key, listing=True)
                 headers.update({"Host": authority, "Accept": "application/json", "Accept-Encoding": "identity"})
-                async with client.stream("GET", url, headers=headers, extensions={"sni_hostname": hostname}) as response:
+                response = await send_pinned(client, urls, hostname, headers)
+                try:
                     if not response.is_success:
                         raise await provider_error(response)
-                    content = bytearray()
-                    async for chunk in response.aiter_bytes(chunk_size=65536):
-                        content.extend(chunk)
-                        if len(content) > 4 * 1024 * 1024:
-                            raise HTTPException(502, "服务商模型列表过大")
-            payload = json.loads(content)
+                    payload = await read_limited(response, 4 * 1024 * 1024, "服务商模型列表过大")
+                finally:
+                    await response.aclose()
             rows = payload.get("data") if isinstance(payload, dict) else None
             if not isinstance(rows, list):
                 raise ValueError("model list format")
@@ -198,29 +330,35 @@ class ProviderAdapter:
             raise HTTPException(502, "服务商未返回可读取的模型列表") from error
 
     async def complete(self, row, body):
-        client = httpx.AsyncClient(timeout=httpx.Timeout(180, connect=15), trust_env=False)
+        client = provider_client(row["endpoint"], httpx.Timeout(180, connect=15))
+        response = None
         streaming = False
+        stage = "resolve"
         try:
             route, payload = prepare_request(row["endpoint"], row["model"], body)
-            url, authority, hostname = await public_target(client, row["endpoint"] + route)
+            urls, authority, hostname = await public_target(client, row["endpoint"] + route)
             key = cipher().decrypt(row["credential"].encode()).decode()
-            req = client.build_request("POST", url, json=payload, headers={
-                "Host": authority, **provider_headers(hostname, key),
-            }, extensions={"sni_hostname": hostname})
-            response = await client.send(req, stream=True)
+            headers = {"Host": authority, **provider_headers(hostname, key), "Accept-Encoding": "identity"}
+            stage = "send"
+            response = await send_pinned(client, urls, hostname, headers, payload)
             if not response.is_success:
                 log.warning("Private model returned status %d", response.status_code)
                 raise await provider_error(response)
             if body.get("stream"):
                 if "text/event-stream" not in response.headers.get("content-type", ""):
                     raise HTTPException(502, "模型服务未返回聊天事件流")
-                async def events():
+                async def close_stream():
                     try:
-                        # WebUI 按行识别 SSE，网络分块可能合并或拆开多条事件。
-                        async for line in response.aiter_lines():
-                            yield (line + "\n").encode("utf-8")
+                        await response.aclose()
                     finally:
                         await client.aclose()
+
+                async def events():
+                    try:
+                        async for line in stream_events(response):
+                            yield line
+                    finally:
+                        await close_stream()
                 event_lines = events()
                 if route == "/responses" and not body.get("metadata"):
                     # 直接访问兼容 API 的客户端需要聊天分块。网页聊天由 WebUI 中间件处理。
@@ -228,18 +366,31 @@ class ProviderAdapter:
                     event_lines = convert_responses_stream_to_chat_completions(event_lines)
                 streaming = True
                 return StreamingResponse(event_lines, media_type="text/event-stream",
-                                         background=BackgroundTask(client.aclose))
-            await response.aread()
-            result = response.json()
+                                         background=BackgroundTask(close_stream))
+            stage = "read"
+            result = await read_limited(response, MAX_RESPONSE_BYTES, "模型回复超过 16 MiB，请缩短输出。")
             if route == "/responses":
                 from open_webui.routers.openai import convert_responses_result
                 return convert_responses_result(result)
             return result
-        except (httpx.HTTPError, ValueError) as exc:
-            log.warning("Private model request failed (%s)", type(exc).__name__)
-            raise HTTPException(502, "无法连接个人模型服务或响应格式有误") from exc
+        except httpx.HTTPError as exc:
+            log.warning("Private model transport failed at %s (%s)", stage, type(exc).__name__)
+            if stage == "resolve":
+                detail = "无法完成服务地址的公网 DNS 查询，请稍后重试。"
+            elif isinstance(exc, httpx.RemoteProtocolError):
+                detail = "上游连接意外关闭，未收到完整回复，请稍后重试。"
+            elif isinstance(exc, httpx.TimeoutException):
+                detail = "等待个人模型服务超时，请稍后重试。"
+            else:
+                detail = "个人模型网络连接失败，请稍后重试。"
+            raise HTTPException(502, detail) from exc
+        except ValueError as exc:
+            log.warning("Invalid private model data at %s (%s)", stage, type(exc).__name__)
+            raise HTTPException(502, "个人模型请求或响应数据格式有误。") from exc
         finally:
             if not streaming:
+                if response is not None:
+                    await response.aclose()
                 await client.aclose()
 
 
